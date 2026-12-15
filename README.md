@@ -98,9 +98,21 @@ python -m eval.score --predictions predictions.jsonl --data-dir PhySciBench --ou
 ```
 
  ======== 修改部分
+
+当前本仓库支持 **DeepSeek + Terminus-2 本地终端模式**，直接运行
+`python -m eval.predict --agent terminus-2 --terminus-environment local`，
+不需要 Docker、Codex CLI、sudo 或另一个 benchmark checkout。
+预测模型为 `deepseek-v4.1-flash`，judge 为 `gpt-5.5`；完整命令见
+[LOCAL_TERMINUS.md](LOCAL_TERMINUS.md)。本地模式复用已安装的 Terminus-2 Python
+实现，只把终端环境切换到宿主机；数据加载和评分仍走本仓库入口。
+模型命令以当前用户权限执行，工作目录不提供容器隔离，分数也不保证与 Docker 相同。
+下面的 Codex 命令保留为旧后端的可选用法，不是当前实验入口。
+
 For the original-side Codex agent (CLI `0.167.0`), run the following from the repository root.
-Replace `<MODEL_ID>` with the model's raw ID and configure `OPENAI_API_KEY` (optionally
-`OPENAI_BASE_URL` for a Responses-compatible endpoint) and `JUDGE_LLM_*` in your environment.
+Replace `<MODEL_ID>` with the model's raw ID and configure `OPENAI_API_KEY`,
+`OPENAI_BASE_URL`, and `JUDGE_LLM_MODEL` in your environment. Prediction and judging
+share the key and base URL; the endpoint must support Responses for Codex and
+Chat Completions structured output for the judge.
 The scorer does not load `.env` automatically.
 
 ```bash
@@ -116,8 +128,86 @@ python -m eval.score --data-dir PhySciBench \
 
 `metrics.json` reports the **overall Average Score** plus **per-`category`** and **per-`type`** accuracy / average score.
 
-**Judge configuration** (OpenAI-compatible endpoint), via env vars (see [`.env.example`](.env.example)):
-`JUDGE_LLM_API_KEY`, `JUDGE_LLM_BASE_URL`, `JUDGE_LLM_MODEL`, `JUDGE_LLM_TYPE`.
+### Run the independent 15-task Codex subset
+
+This repository runs independently with Python and the locally installed Codex
+CLI. It does not import Harbor, inspect a sibling repository, use a shared Docker
+image, or call another project's launcher. The fixed 15 IDs (three per task type)
+are maintained locally in `config/parity15-task-ids.txt`. Generate the subset
+using only this repository's downloaded benchmark:
+
+```bash
+python scripts/select_tasks.py
+```
+
+Export the same three variables used for the Harbor experiment in this terminal.
+Prediction and judging share the API key and base URL; only the judge's model
+name is exported. Substitute your own key without storing it in this document:
+
+```bash
+read -rsp "API key: " OPENAI_API_KEY
+printf '\n'
+export OPENAI_API_KEY
+export OPENAI_BASE_URL="https://4router.net/v1"
+export JUDGE_LLM_MODEL="gpt-5.2"
+```
+
+Use the same values in the two independent terminals. No `PREDICT_LLM_*`,
+`JUDGE_LLM_API_KEY`, or `JUDGE_LLM_BASE_URL` variables are needed for these commands.
+The shared `OPENAI_*` connection takes precedence over old role-specific values.
+The prediction endpoint must support Responses API; the judge must support
+Chat Completions with nested JSON Schema output. Use raw model identifiers.
+The commands do not load `.env` automatically. Install Codex CLI `0.167.0` locally;
+`--codex-required-version` checks it before producing answers.
+
+If the Codex version on your PATH differs, install the pinned version locally:
+
+```bash
+npm install --prefix .venv/codex-cli --no-save @openai/codex@0.167.0
+export PATH="$PWD/.venv/codex-cli/node_modules/.bin:$PATH"
+```
+
+Run one round from this repository's root:
+
+```bash
+RUN=1
+python -m eval.predict --agent codex \
+  --model gpt-6-sol \
+  --benchmark PhySciBench/physcibench.parity15.json --data-dir PhySciBench \
+  --out "parity-runs/parity15-run-$RUN/predictions.jsonl" \
+  --concurrency 1 --timeout 1800 --max-retries 1 \
+  --reasoning-effort medium --web-search disabled \
+  --codex-required-version 0.167.0 \
+  --codex-prompt-template config/codex-parity-prompt.txt \
+  --codex-answer-file response.txt
+python -m eval.score \
+  --benchmark PhySciBench/physcibench.parity15.json --data-dir PhySciBench \
+  --predictions "parity-runs/parity15-run-$RUN/predictions.jsonl" \
+  --out "parity-runs/parity15-run-$RUN/metrics.json" \
+  --samples-out "parity-runs/parity15-run-$RUN/judgments.json" --judge-concurrency 1
+```
+
+`--model gpt-6-sol` is the prediction model setting for this Python command;
+keep it equal to the model name configured in the independent Harbor YAML.
+The Python command does not read the Harbor configuration or another repository.
+
+Repeat with `RUN=2` and `RUN=3` using fresh output directories. Each round generates
+new answers. For the parity study, complete each round on both implementations
+before advancing to the next round.
+
+The local prompt template supplies relative `files/` paths and the `response.txt`
+answer contract. The reference answers, rubrics, and judge prompts stay within
+this repository. Both prediction and scoring are explicitly restricted to the
+15-record subset, so the denominator is 15. `--samples-out` additionally preserves
+per-question judgments. Inspect missing predictions and judge errors before
+comparing scores. This original-side agent runs on the host with its own Codex
+sandbox and tools; no Docker dependency has been added to these commands.
+
+**Shared API configuration**, via env vars (see [`.env.example`](.env.example)):
+`OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `JUDGE_LLM_MODEL`. The judge defaults to
+`chat.completions`. Role-specific `JUDGE_LLM_API_KEY` / `JUDGE_LLM_BASE_URL` and
+`PREDICT_LLM_*` connection values remain optional fallbacks when the shared
+`OPENAI_*` connection is unset; they are not required by the commands above.
 
 > **Judge endpoint requirement:** long-form / rubric grading uses structured outputs
 > (`chat.completions.parse` with a nested `response_format` schema). Your judge endpoint
@@ -145,3 +235,14 @@ If you find our work helpful for your research, please consider citing our work.
   year    = {2026}
 }
 ```
+
+
+
+
+
+
+
+conda activate harbor-physcibench-adaptor
+cd /mnt/shared-storage-user/jxing/harbor-adaptor-physcibench/physci-deepresearch
+
+bash ./run_three_rounds.sh

@@ -54,18 +54,29 @@ class CodexAgent:
         web_search: str = "disabled",
         config_overrides: list[str] | None = None,
         full_access: bool = False,
+        prompt_template: str | pathlib.Path | None = None,
+        answer_file: str = "answer.txt",
+        required_version: str | None = None,
+        docker_image: str | None = None,
     ) -> None:
-        executable = shutil.which(codex_bin)
+        self.docker_image = docker_image
+        executable = shutil.which("docker" if docker_image else codex_bin)
         if executable is None:
             raise ValueError("Codex CLI not found. Install @openai/codex or pass --codex-bin /path/to/codex.")
         try:
             version = subprocess.run(
-                [executable, "--version"], capture_output=True, text=True, timeout=15, check=True
+                ([executable, "run", "--rm", "--pull=never", "--network=none", docker_image, "codex", "--version"]
+                 if docker_image else [executable, "--version"]),
+                capture_output=True, text=True, timeout=30, check=True
             ).stdout.strip()
         except subprocess.SubprocessError as exc:
             raise RuntimeError(f"Cannot run {codex_bin} --version: {exc}") from exc
         if timeout <= 0 or max_attempts < 1:
             raise ValueError("Codex timeout and max_attempts must be positive.")
+        if required_version and version != f"codex-cli {required_version}":
+            raise ValueError(f"Expected codex-cli {required_version}, got {version!r}")
+        if pathlib.Path(answer_file).name != answer_file or answer_file in ("", ".", ".."):
+            raise ValueError("answer_file must be a single filename")
         if any(not item.partition("=")[0].strip() or "=" not in item for item in config_overrides or []):
             raise ValueError("Each --codex-config must have the form KEY=VALUE.")
         self.executable = str(pathlib.Path(executable).absolute())
@@ -75,6 +86,8 @@ class CodexAgent:
         self.max_attempts = max_attempts
         self.attach_files = attach_files
         self.full_access = full_access
+        self.answer_file = answer_file
+        self.prompt_template = pathlib.Path(prompt_template).read_text() if prompt_template else None
         self.config = ['approval_policy="never"', f"web_search={json.dumps(web_search)}"]
         if reasoning_effort is not None:
             self.config.append(f"model_reasoning_effort={json.dumps(reasoning_effort)}")
@@ -103,6 +116,7 @@ class CodexAgent:
             "agent": "codex", "version": version, "model": model,
             "timeout": timeout, "max_attempts": max_attempts,
             "attach_files": attach_files, "full_access": full_access,
+            "answer_file": answer_file,
             "config": [_redact_config(value) for value in self.config],
             "note": "Codex also loads the user's existing config/auth; align it on both parity sides.",
         }
@@ -128,6 +142,11 @@ class CodexAgent:
                 shutil.copy2(source, target)
                 attachments.append("files/" + relative.as_posix())
         prompt = sample.raw_question
+        if self.prompt_template is not None:
+            return self.prompt_template.format(
+                question=prompt,
+                attachments="\n".join(f"- `{name}`" for name in attachments),
+            )
         if attachments:
             prompt += "\n\nAttachments (paths are relative to the working directory):\n"
             prompt += "\n".join(f"- {name}" for name in attachments)
@@ -145,6 +164,22 @@ class CodexAgent:
         for value in self.config:
             command.extend(["-c", value])
         command.append("-")
+        container_name = None
+        if self.docker_image:
+            import uuid
+            container_name = "physci-codex-" + uuid.uuid4().hex
+            command[0] = "codex"
+            command[command.index("--output-last-message") + 1] = "/logs/parity/final_message.txt"
+            docker = [self.executable, "run", "--rm", "--init", "--pull=never", "-i",
+                      "--name", container_name, "--cpus=1", "--memory=2048m", "--workdir=/workspace",
+                      "--mount", f"type=bind,src={workspace},dst=/workspace",
+                      "--mount", f"type=bind,src={attempt_dir},dst=/logs/parity",
+                      "-e", "CODEX_HOME=/tmp/codex-parity"]
+            for name in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL",
+                         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+                if name in self.env:
+                    docker.extend(["-e", name])
+            command = docker + [self.docker_image] + command
         with (attempt_dir / "events.jsonl").open("wb") as stdout, (attempt_dir / "stderr.log").open("wb") as stderr:
             process = await asyncio.create_subprocess_exec(
                 *command, cwd=workspace, env=self.env, stdin=asyncio.subprocess.PIPE,
@@ -163,14 +198,23 @@ class CodexAgent:
                     pass
                 await process.wait()
                 raise
+            finally:
+                if container_name:
+                    cleanup = await asyncio.create_subprocess_exec(self.executable, "rm", "-f", container_name,
+                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                    try:
+                        await asyncio.wait_for(cleanup.wait(), 20)
+                    except asyncio.TimeoutError:
+                        cleanup.kill()
+                        await cleanup.wait()
         if process.returncode:
             raise RuntimeError(f"Codex exited with code {process.returncode}; see {attempt_dir / 'stderr.log'}")
-        answer = workspace / "answer.txt"
+        answer = workspace / self.answer_file
         if answer.is_symlink() or not answer.is_file():
-            raise RuntimeError("Codex did not produce answer.txt; see the saved events/final_message.")
+            raise RuntimeError(f"Codex did not produce {self.answer_file}; see the saved events/final_message.")
         response = answer.read_text(encoding="utf-8")
         if not response.strip():
-            raise RuntimeError("Codex produced an empty answer.txt.")
+            raise RuntimeError(f"Codex produced an empty {self.answer_file}.")
         return response
 
     async def predict(self, sample: Sample) -> str | None:

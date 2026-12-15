@@ -10,7 +10,7 @@ The class body is copied VERBATIM. The ONLY edits are:
        `beta.chat.completions.parse(response_format=<pydantic>)` is inherited.
 
 Env-var fallbacks inside the client remain the source `UTU_LLM_*` reads
-verbatim; the canonical `JUDGE_LLM_*` precedence is applied upstream in
+verbatim; shared connection and judge-model selection are applied upstream in
 `eval.config`, which passes explicit api_key/base_url/type/model values.
 """
 

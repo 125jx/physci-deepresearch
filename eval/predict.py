@@ -16,8 +16,8 @@ above and the `id`s line up with `physcibench.json`.
 
 Model-under-test connection (CLI flag overrides env; env precedence shown):
     --model      / PREDICT_LLM_MODEL     > OPENAI_MODEL
-    --base-url   / PREDICT_LLM_BASE_URL  > OPENAI_BASE_URL
-    --api-key    / PREDICT_LLM_API_KEY   > OPENAI_API_KEY
+    --base-url   / OPENAI_BASE_URL      > PREDICT_LLM_BASE_URL
+    --api-key    / OPENAI_API_KEY       > PREDICT_LLM_API_KEY
 
 Example:
     python -m eval.predict --data-dir PhySciBench --out predictions.jsonl \
@@ -29,6 +29,9 @@ text-only endpoint (or JSON-only download without `files/`) pass
 
 Use `--agent codex` to generate the same predictions with the Codex CLI instead
 of a single LLM request. See README.md for original-side run commands.
+Use `--agent terminus-2 --terminus-environment local` for the local host terminal,
+or pass `--terminus-image` for Docker. Both reuse the installed Terminus-2 loop;
+no Codex CLI is needed. Local model commands run as the current OS user.
 """
 
 import argparse
@@ -282,27 +285,37 @@ async def run_predictions(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PhySciBench baseline prediction generator")
-    parser.add_argument("--agent", choices=("llm", "codex"), default="llm", help="Prediction backend (default: llm)")
+    parser.add_argument("--agent", choices=("llm", "codex", "terminus-2"), default="llm", help="Prediction backend (default: llm)")
+    parser.add_argument("--terminus-image", help="Prewarmed Docker image for --agent terminus-2")
+    parser.add_argument("--terminus-environment", choices=("local", "docker"),
+                        help="Terminus-2 terminal: defaults to local, or docker when --terminus-image is supplied")
+    parser.add_argument("--terminus-no-recording", action="store_true",
+                        help="Disable asciinema recording explicitly (the agent loop is unchanged)")
+    parser.add_argument("--terminus-prompt-template", help="Prompt template matching the adapted side")
     parser.add_argument("--data-dir", default="PhySciBench", help="Data dir holding physcibench.json and files/ (default: PhySciBench)")
     parser.add_argument("--benchmark", default=None, help="Path to physcibench.json (default: <data-dir>/physcibench.json)")
     parser.add_argument("--out", default="predictions.jsonl", help="Output predictions path (default: predictions.jsonl)")
     parser.add_argument("--model", default=None, help="Model id (default: env PREDICT_LLM_MODEL / OPENAI_MODEL)")
-    parser.add_argument("--base-url", default=None, help="OpenAI-compatible base URL (default: env PREDICT_LLM_BASE_URL / OPENAI_BASE_URL)")
-    parser.add_argument("--api-key", default=None, help="API key (default: env PREDICT_LLM_API_KEY / OPENAI_API_KEY)")
-    parser.add_argument("--concurrency", type=int, default=None, help="Max concurrent samples (default: llm=8, codex=1)")
+    parser.add_argument("--base-url", default=None, help="OpenAI-compatible base URL (default: env OPENAI_BASE_URL / PREDICT_LLM_BASE_URL)")
+    parser.add_argument("--api-key", default=None, help="API key (default: env OPENAI_API_KEY / PREDICT_LLM_API_KEY)")
+    parser.add_argument("--concurrency", type=int, default=None, help="Max concurrent samples (default: llm=8, agent backends=1)")
     parser.add_argument("--limit", type=int, default=None, help="Predict only the first N samples")
     parser.add_argument("--no-attach-files", dest="attach_files", action="store_false", help="Send question text only (no figures/PDFs)")
     parser.add_argument("--temperature", type=float, default=None, help="Sampling temperature (omitted from the request if unset)")
-    parser.add_argument("--max-retries", type=int, default=None, help="Max attempts per sample (default: llm=4, codex=1)")
+    parser.add_argument("--max-retries", type=int, default=None, help="Max attempts per sample (default: llm=4, agent backends=1)")
     parser.add_argument("--timeout", type=float, default=3600.0, help="Per-request timeout in seconds (default: 3600)")
     parser.add_argument("--resume", action="store_true", help="Skip ids already present in --out and append")
     codex = parser.add_argument_group("Codex backend (--agent codex)")
     codex.add_argument("--codex-bin", default="codex", help="Codex executable name or path")
+    codex.add_argument("--codex-docker-image", help="Run Codex in this prewarmed Docker image instead of on the host")
     codex.add_argument("--codex-logs-dir", default=None, help="Run logs/workspaces (default: <out-stem>.codex-logs/)")
     codex.add_argument("--reasoning-effort", default=None, help="Codex model_reasoning_effort; match the Harbor-side setting")
     codex.add_argument("--web-search", choices=("disabled", "cached", "live"), default="disabled", help="Codex web search mode (default: disabled)")
     codex.add_argument("--codex-config", action="append", default=[], metavar="KEY=VALUE", help="Additional Codex TOML override; repeatable, applied last")
     codex.add_argument("--codex-full-access", action="store_true", help="Use Harbor-style approval/sandbox bypass inside an externally isolated environment")
+    codex.add_argument("--codex-prompt-template", help="Local prompt template with {question} and {attachments}")
+    codex.add_argument("--codex-answer-file", default="answer.txt", help="Answer filename in the task workspace")
+    codex.add_argument("--codex-required-version", help="Fail if the local Codex CLI version differs")
     parser.set_defaults(attach_files=True)
     return parser.parse_args(argv)
 
@@ -317,17 +330,34 @@ def main(argv: list[str] | None = None) -> None:
     model = args.model or _env("PREDICT_LLM_MODEL", "OPENAI_MODEL")
     if not model:
         raise SystemExit("No model configured. Pass --model or set PREDICT_LLM_MODEL / OPENAI_MODEL.")
-    base_url = args.base_url or _env("PREDICT_LLM_BASE_URL", "OPENAI_BASE_URL")
-    api_key = args.api_key or _env("PREDICT_LLM_API_KEY", "OPENAI_API_KEY")
+    base_url = args.base_url or _env("OPENAI_BASE_URL", "PREDICT_LLM_BASE_URL")
+    api_key = args.api_key or _env("OPENAI_API_KEY", "PREDICT_LLM_API_KEY")
 
-    concurrency = args.concurrency if args.concurrency is not None else (1 if args.agent == "codex" else 8)
-    max_retries = args.max_retries if args.max_retries is not None else (1 if args.agent == "codex" else 4)
+    concurrency = args.concurrency if args.concurrency is not None else (8 if args.agent == "llm" else 1)
+    max_retries = args.max_retries if args.max_retries is not None else (4 if args.agent == "llm" else 1)
     if concurrency < 1 or max_retries < 1 or args.timeout <= 0:
         raise SystemExit("--concurrency, --max-retries, and --timeout must be positive.")
     if args.limit is not None and args.limit < 0:
         raise SystemExit("--limit must be nonnegative.")
 
     predictor = None
+    if args.agent == "terminus-2":
+        environment = args.terminus_environment or ("docker" if args.terminus_image else "local")
+        if environment == "docker" and not args.terminus_image:
+            raise SystemExit("Docker mode requires --terminus-image")
+        if not args.terminus_prompt_template:
+            args.terminus_prompt_template = pathlib.Path(__file__).resolve().parents[1] / "config/parity-prompt.txt"
+        if args.temperature is not None or not args.attach_files or max_retries != 1:
+            raise SystemExit("Terminus-2 requires local attachments, no --temperature, and --max-retries 1")
+        from .agents.terminus2 import Terminus2Agent
+        try:
+            predictor = Terminus2Agent(model=model, files_dir=data_dir / "files",
+                logs_dir=pathlib.Path(args.out).with_suffix(".terminus-logs"), image=args.terminus_image,
+                base_url=base_url, api_key=api_key, timeout=args.timeout, environment=environment,
+                record_terminal_session=not args.terminus_no_recording,
+                prompt_template=args.terminus_prompt_template).predict
+        except (OSError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
     if args.agent == "codex":
         if args.temperature is not None:
             raise SystemExit("--temperature is only supported by --agent llm; configure Codex with --codex-config if supported.")
@@ -348,6 +378,10 @@ def main(argv: list[str] | None = None) -> None:
                 web_search=args.web_search,
                 config_overrides=args.codex_config,
                 full_access=args.codex_full_access,
+                prompt_template=args.codex_prompt_template,
+                answer_file=args.codex_answer_file,
+                required_version=args.codex_required_version,
+                docker_image=args.codex_docker_image,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             raise SystemExit(str(exc)) from exc

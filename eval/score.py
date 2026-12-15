@@ -39,6 +39,7 @@ async def run_scoring(
     judge_concurrency: int = 8,
     limit: int | None = None,
     judge: PhySciBenchJudge | None = None,
+    samples_out: str | pathlib.Path | None = None,
 ) -> dict:
     """Load, join, judge, and aggregate. Returns the metrics dict.
 
@@ -76,6 +77,11 @@ async def run_scoring(
             return await judge.judge_one(sample)
 
     judged = await asyncio.gather(*[_judge(s) for s in samples])
+    if samples_out is not None:
+        pathlib.Path(samples_out).write_text(
+            json.dumps([sample.as_dict() for sample in judged], ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     metrics = judge.calculate_metrics(judged)
     overall = {
@@ -111,6 +117,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dataset", default="PhySciBench", help="Benchmark name (default: PhySciBench)")
     parser.add_argument("--judge-concurrency", type=int, default=8, help="Max concurrent judge calls (default: 8)")
     parser.add_argument("--limit", type=int, default=None, help="Score only the first N samples")
+    parser.add_argument("--samples-out", help="Save per-question judgments for parity auditing")
     return parser.parse_args(argv)
 
 
@@ -129,6 +136,7 @@ def main(argv: list[str] | None = None) -> None:
             dataset=args.dataset,
             judge_concurrency=args.judge_concurrency,
             limit=args.limit,
+            samples_out=args.samples_out,
         )
     )
 

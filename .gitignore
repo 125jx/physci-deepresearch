@@ -33,6 +33,7 @@ venv/
 *.lock
 *.log
 test/
+/parity-runs/
 
 # OS
 .DS_Store
