@@ -1,6 +1,3 @@
 {question}
-
-Supporting files (relative to the working directory):
-{attachments}
-
+{attachment_section}
 Write your complete answer to `response.txt`. Follow the answer format specified in the question.

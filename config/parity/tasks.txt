@@ -1,4 +1,3 @@
-# Fixed sample from the 162-task scope, seed 20261201, three tasks per type.
 physci-011
 physci-101
 physci-102
@@ -10,7 +9,7 @@ physci-054
 physci-060
 physci-032
 physci-041
-physci-185
+physci-158
 physci-091
 physci-174
 physci-199

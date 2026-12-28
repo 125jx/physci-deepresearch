@@ -1,0 +1,9 @@
+**
+!eval/
+!eval/*.py
+!eval/judge_templates.yaml
+!config/
+!config/parity/
+!config/parity/judge-requirements.txt
+!config/parity/agent-entrypoint.sh
+!config/parity/check-egress.sh

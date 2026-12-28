@@ -253,7 +253,6 @@ async def run_predictions(
                     )
             if response is None:
                 counters["failed"] += 1
-                return
             async with write_lock:
                 out_f.write(json.dumps({"id": sample.id, "response": response}, ensure_ascii=False) + "\n")
                 out_f.flush()
@@ -262,8 +261,14 @@ async def run_predictions(
                 if done % 10 == 0 or done == len(todo):
                     logger.info("Progress: %d/%d (%d failed).", done, len(todo), counters["failed"])
 
+        workers = [asyncio.create_task(worker(sample)) for sample in todo]
         try:
-            await asyncio.gather(*(worker(s) for s in todo))
+            await asyncio.gather(*workers)
+        except BaseException:
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
         finally:
             if client is not None:
                 await client.close()
@@ -308,6 +313,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     codex = parser.add_argument_group("Codex backend (--agent codex)")
     codex.add_argument("--codex-bin", default="codex", help="Codex executable name or path")
     codex.add_argument("--codex-docker-image", help="Run Codex in this prewarmed Docker image instead of on the host")
+    codex.add_argument("--codex-docker-network", help="An externally restricted Docker egress network")
+    codex.add_argument("--codex-egress-socket", help="Private Unix socket of the original-side HTTPS allowlist")
+    codex.add_argument("--codex-strict-failures", action="store_true",
+                       help="Abort the run on Codex execution faults; only a missing usable submission scores zero")
     codex.add_argument("--codex-logs-dir", default=None, help="Run logs/workspaces (default: <out-stem>.codex-logs/)")
     codex.add_argument("--reasoning-effort", default=None, help="Codex model_reasoning_effort; match the Harbor-side setting")
     codex.add_argument("--web-search", choices=("disabled", "cached", "live"), default="disabled", help="Codex web search mode (default: disabled)")
@@ -382,6 +391,9 @@ def main(argv: list[str] | None = None) -> None:
                 answer_file=args.codex_answer_file,
                 required_version=args.codex_required_version,
                 docker_image=args.codex_docker_image,
+                docker_network=args.codex_docker_network,
+                egress_socket=args.codex_egress_socket,
+                strict_failures=args.codex_strict_failures,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             raise SystemExit(str(exc)) from exc

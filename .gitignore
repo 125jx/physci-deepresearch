@@ -34,6 +34,10 @@ venv/
 *.log
 test/
 /parity-runs/
+/parity-runs-*/
 
 # OS
 .DS_Store
+
+/parity-execution/
+/.eg.*/

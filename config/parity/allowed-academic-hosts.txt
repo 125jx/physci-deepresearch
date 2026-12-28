@@ -1,0 +1,15 @@
+doi.org
+api.crossref.org
+arxiv.org
+export.arxiv.org
+journals.aps.org
+pubs.acs.org
+pubs.rsc.org
+nature.com
+*.nature.com
+sciencedirect.com
+*.sciencedirect.com
+link.springer.com
+onlinelibrary.wiley.com
+iopscience.iop.org
+pubs.aip.org

@@ -13,6 +13,7 @@ import pathlib
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 
@@ -28,6 +29,34 @@ ANSWER_INSTRUCTION = (
     "include the complete executable code in answer.txt, not just a path to it.\n"
     "Do not ask for human assistance."
 )
+
+
+class NoSubmissionError(RuntimeError):
+    """Codex completed successfully without a usable answer file."""
+
+
+class CodexInfrastructureError(RuntimeError):
+    """The attempt did not produce a valid execution result."""
+
+
+class CodexInvalidEncryptedContentError(CodexInfrastructureError):
+    """The predictor rejected encrypted content in the Codex session."""
+
+
+def _has_invalid_encrypted_content(events_path: pathlib.Path) -> bool:
+    with events_path.open(encoding="utf-8", errors="replace") as events:
+        for line in events:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if (
+                isinstance(event, dict)
+                and event.get("type") in {"error", "turn.failed"}
+                and "invalid_encrypted_content" in line
+            ):
+                return True
+    return False
 
 
 def _redact_config(value: str) -> str:
@@ -58,8 +87,18 @@ class CodexAgent:
         answer_file: str = "answer.txt",
         required_version: str | None = None,
         docker_image: str | None = None,
+        docker_network: str | None = None,
+        egress_socket: str | pathlib.Path | None = None,
+        strict_failures: bool = False,
     ) -> None:
         self.docker_image = docker_image
+        if egress_socket and (not docker_image or docker_network):
+            raise ValueError("A private egress socket requires Docker and cannot be combined with a Docker network.")
+        self.egress_socket = pathlib.Path(egress_socket).resolve(strict=True) if egress_socket else None
+        if self.egress_socket and not self.egress_socket.is_socket():
+            raise ValueError("Codex egress path must be a Unix socket.")
+        self.docker_network = docker_network
+        self.strict_failures = strict_failures
         executable = shutil.which("docker" if docker_image else codex_bin)
         if executable is None:
             raise ValueError("Codex CLI not found. Install @openai/codex or pass --codex-bin /path/to/codex.")
@@ -118,7 +157,9 @@ class CodexAgent:
             "attach_files": attach_files, "full_access": full_access,
             "answer_file": answer_file,
             "config": [_redact_config(value) for value in self.config],
-            "note": "Codex also loads the user's existing config/auth; align it on both parity sides.",
+            "docker_image": docker_image, "docker_network": "none" if self.egress_socket else docker_network,
+            "egress": "private_https_allowlist" if self.egress_socket else None,
+            "strict_failures": strict_failures,
         }
         (self.logs_dir / "run.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
         logger.info("Codex %s; logs/workspaces: %s", version, self.logs_dir)
@@ -143,9 +184,12 @@ class CodexAgent:
                 attachments.append("files/" + relative.as_posix())
         prompt = sample.raw_question
         if self.prompt_template is not None:
+            attachment_lines = "\n".join(f"- `{name}`" for name in attachments)
+            section = f"\nSupporting files:\n{attachment_lines}\n" if attachments else ""
             return self.prompt_template.format(
+                attachment_section=section,
                 question=prompt,
-                attachments="\n".join(f"- `{name}`" for name in attachments),
+                attachments=attachment_lines,
             )
         if attachments:
             prompt += "\n\nAttachments (paths are relative to the working directory):\n"
@@ -169,14 +213,23 @@ class CodexAgent:
             import uuid
             container_name = "physci-codex-" + uuid.uuid4().hex
             command[0] = "codex"
-            command[command.index("--output-last-message") + 1] = "/logs/parity/final_message.txt"
-            docker = [self.executable, "run", "--rm", "--init", "--pull=never", "-i",
+            command[command.index("--output-last-message") + 1] = "/workspace/.codex-final-message.txt"
+            codex_home = "/run/physci-codex-home"
+            docker = [self.executable, "run", "--init", "--pull=never", "-i",
                       "--name", container_name, "--cpus=1", "--memory=2048m", "--workdir=/workspace",
                       "--mount", f"type=bind,src={workspace},dst=/workspace",
-                      "--mount", f"type=bind,src={attempt_dir},dst=/logs/parity",
-                      "-e", "CODEX_HOME=/tmp/codex-parity"]
-            for name in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL",
-                         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+                      "--tmpfs", f"{codex_home}:rw,exec,nosuid,nodev,mode=1777",
+                      "-e", f"CODEX_HOME={codex_home}"]
+            if self.docker_network or self.egress_socket:
+                docker.extend(["--network", self.docker_network or "none", "--cap-drop=ALL",
+                               "--security-opt=no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
+                               "-e", f"HOME={codex_home}"])
+            if self.egress_socket:
+                docker.extend(["--mount", f"type=bind,src={self.egress_socket},dst=/run/physci-egress.sock,readonly",
+                               "--entrypoint", "/usr/local/bin/agent-entrypoint.sh"])
+                for key in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+                    docker.extend(["-e", f"{key}=", "-e", f"{key.upper()}="])
+            for name in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
                 if name in self.env:
                     docker.extend(["-e", name])
             command = docker + [self.docker_image] + command
@@ -201,26 +254,52 @@ class CodexAgent:
             finally:
                 if container_name:
                     cleanup = await asyncio.create_subprocess_exec(self.executable, "rm", "-f", container_name,
-                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
                     try:
-                        await asyncio.wait_for(cleanup.wait(), 20)
-                    except asyncio.TimeoutError:
+                        _, error = await asyncio.wait_for(cleanup.communicate(), 20)
+                    except asyncio.TimeoutError as exc:
                         cleanup.kill()
                         await cleanup.wait()
+                        raise CodexInfrastructureError("Docker container cleanup timed out.") from exc
+                    if cleanup.returncode and b"No such container" not in error:
+                        raise CodexInfrastructureError("Docker failed to remove the Codex container.")
         if process.returncode:
-            raise RuntimeError(f"Codex exited with code {process.returncode}; see {attempt_dir / 'stderr.log'}")
-        answer = workspace / self.answer_file
-        if answer.is_symlink() or not answer.is_file():
-            raise RuntimeError(f"Codex did not produce {self.answer_file}; see the saved events/final_message.")
-        response = answer.read_text(encoding="utf-8")
+            if _has_invalid_encrypted_content(attempt_dir / "events.jsonl"):
+                raise CodexInvalidEncryptedContentError(
+                    "Predictor rejected encrypted content (invalid_encrypted_content)."
+                )
+            raise CodexInfrastructureError(
+                f"Codex or Docker exited with code {process.returncode}; see {attempt_dir / 'stderr.log'}"
+            )
+        return self._read_submission(workspace / self.answer_file)
+
+    @staticmethod
+    def _read_submission(answer: pathlib.Path) -> str:
+        limit = 4 * 1024 * 1024
+        try:
+            metadata = answer.lstat()
+        except FileNotFoundError:
+            raise NoSubmissionError(f"Codex did not produce {answer.name}.") from None
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > limit:
+            raise NoSubmissionError("The submission must be a regular file of at most 4 MiB.")
+        try:
+            with answer.open("rb") as stream:
+                content = stream.read(limit + 1)
+            if len(content) > limit:
+                raise NoSubmissionError("The submission exceeded the 4 MiB artifact limit.")
+            response = content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        except UnicodeDecodeError:
+            raise NoSubmissionError("The submission is not UTF-8.") from None
         if not response.strip():
-            raise RuntimeError(f"Codex produced an empty {self.answer_file}.")
+            raise NoSubmissionError(f"Codex produced an empty {answer.name}.")
         return response
 
     async def predict(self, sample: Sample) -> str | None:
         digest = hashlib.sha256(sample.id.encode()).hexdigest()[:8]
         sample_name = re.sub(r"[^A-Za-z0-9_.-]", "_", sample.id)[:80] + "-" + digest
-        for attempt in range(1, self.max_attempts + 1):
+        attempt = 1
+        attempt_limit = self.max_attempts
+        while attempt <= attempt_limit:
             attempt_dir = self.logs_dir / sample_name / f"attempt-{attempt}"
             workspace = attempt_dir / "workspace"
             workspace.mkdir(parents=True)
@@ -231,7 +310,15 @@ class CodexAgent:
             except (OSError, ValueError, RuntimeError, asyncio.TimeoutError) as exc:
                 message = f"{type(exc).__name__}: {exc}"
                 (attempt_dir / "error.txt").write_text(message, encoding="utf-8")
-                logger.warning("Sample %s: Codex attempt %d/%d failed: %s", sample.id, attempt, self.max_attempts, message)
-                if attempt < self.max_attempts:
+                logger.warning("Sample %s: Codex attempt %d/%d failed: %s", sample.id, attempt, attempt_limit, message)
+                if self.strict_failures and attempt == 1 and isinstance(exc, CodexInvalidEncryptedContentError):
+                    # A fresh process and workspace start a new provider session.
+                    attempt_limit = max(attempt_limit, 2)
+                elif self.strict_failures and not isinstance(exc, NoSubmissionError):
+                    raise CodexInfrastructureError(
+                        f"Codex execution failed for {sample.id}; see {attempt_dir / 'error.txt'}."
+                    ) from exc
+                if attempt < attempt_limit:
                     await asyncio.sleep(min(2 ** (attempt - 1), 30))
+                attempt += 1
         return None
